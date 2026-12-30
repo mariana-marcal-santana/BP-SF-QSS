@@ -6,8 +6,7 @@ import math
 import scipy.sparse as sp
 import multiprocessing as mp
 from queue import Empty
-import cudaq_qec as qec
-
+# import cudaq_qec as qec
 
 def compute_syndrome_sparse(pcm_csc, test_positions):
     """Compute syndrome for sparse test vector efficiently"""
@@ -90,7 +89,7 @@ def sample_n_choose_k(iterable, k, num_samples):
     
 
 class FullBP:
-    def __init__(self, pcm, i_max, priors=None, p=None, w_min=0, w_max=0, n_sample=0, topk=0, max_procs=1, scheduling="parallel"):
+    def __init__(self, pcm, i_max, priors=None, p=None, w_min=0, w_max=0, n_sample=0, topk=0, max_procs=1, scheduling="parallel", rank="flip"):
         """
         Initialize the Min-Sum decoder.
 
@@ -133,6 +132,13 @@ class FullBP:
         self.n_sample = n_sample
         self.topk = topk
         self.max_procs = max_procs
+        if rank not in {"flip", "llr", "hybrid", "random"}:
+            raise ValueError(f"Unknown rank rule: {rank}")
+        self.rank = rank
+        # diagnostics used by compare.py
+        self.last_trial_count = 0
+        self.last_candidates = np.array([], dtype=np.int64)
+        self.last_bp_failed = False
         if max_procs > 1:
             self.input_queue = mp.Queue()
             self.output_queue = mp.Queue()
@@ -166,7 +172,10 @@ class FullBP:
             all_combs.extend(sample_n_choose_k(candidates, w, self.n_sample))
         
         if not all_combs:
+            self.last_trial_count = 0
             return False, decoded
+
+        self.last_trial_count = len(all_combs)
 
         chunk_size = math.ceil(len(all_combs) / self.max_procs)
         chunks = [all_combs[i:i + chunk_size] for i in range(0, len(all_combs), chunk_size)]
@@ -210,9 +219,12 @@ class FullBP:
 
 
     def trials(self, syndrome, candidates):
+        self.last_trial_count = 0
+        decoded = np.zeros(self.H.shape[1], dtype=int)
         for w in range(self.w_min, self.w_max+1):
             comb = sample_n_choose_k(candidates, w, self.n_sample)
             for test_pos in comb:
+                self.last_trial_count += 1
                 test_pos = np.array(test_pos)
                 test_syndrome = self.compute_syndrome_sparse(test_pos)
                 new_syndrome = np.remainder(syndrome + test_syndrome, 2)
@@ -248,18 +260,41 @@ class FullBP:
             tuple: (success (np.ndarray), decoded_codewords (np.ndarray))
         """
         decoded = self.bpd.decode(syndromes)
-        success = self.bpd.converge
+        success = bool(self.bpd.converge)
 
-        # If all syndromes are successfully decoded, return the results
+        self.last_bp_failed = not success
+        self.last_trial_count = 0
+        self.last_candidates = np.array([], dtype=np.int64)
+
+        # Initial BP succeeded, or no speculative post-processing requested.
         if success or self.w_max == 0:
             return success, decoded
+
+        counts = np.asarray(self.bpd.oscillation_counts).ravel()
+        llr = np.abs(np.asarray(self.bpd.log_prob_ratios)).ravel()
+        k = int(self.topk)
+
+        if self.rank == "flip":
+            candidates = np.argsort(counts)[-k:]
+        elif self.rank == "llr":
+            candidates = np.argsort(llr)[:k]
+        elif self.rank == "hybrid":
+            # Flips first; small |LLR| breaks ties at the selection boundary.
+            candidates = np.lexsort((-llr, counts))[-k:]
+        elif self.rank == "random":
+            candidates = np.random.choice(len(counts), k, replace=False)
         else:
-            candidates = np.argsort(self.bpd.oscillation_counts)[-self.topk:]
-            if self.max_procs > 1:
-                success, decoded = self.trial_parallel(syndromes, candidates)
-            else:
-                success, decoded = self.trials(syndromes, candidates)
-            return success, decoded
+            raise ValueError(f"Unknown rank rule: {self.rank}")
+
+        candidates = np.asarray(candidates, dtype=np.int64)
+        self.last_candidates = candidates
+
+        if self.max_procs > 1:
+            success, decoded = self.trial_parallel(syndromes, candidates)
+        else:
+            success, decoded = self.trials(syndromes, candidates)
+
+        return success, decoded
 
 
     def compute_syndrome_sparse(self, test_positions):
